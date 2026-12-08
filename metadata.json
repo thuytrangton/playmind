@@ -1,0 +1,6 @@
+{
+  "name": "PLAYMIND MATH",
+  "description": "Nền tảng game học Toán lớp 1–12 kết hợp thi đấu trực tiếp và sưu tập thú cưng kỳ ảo. Play Smart. Think Big.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
