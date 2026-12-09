@@ -38,6 +38,7 @@ interface QuizArenaProps {
   questions: QuestionItem[];
   gradeLevel: number;
   topicCode: string;
+  selectedDifficulty?: string;
   gameMode:
     | 'quick_math'
     | 'math_battle'
@@ -55,8 +56,15 @@ interface QuizArenaProps {
       questionId: number;
       userAnswer: string;
       timeSpentSeconds: number;
+      prompt?: string;
+      correctAnswer?: string;
+      explanation?: string;
+      difficulty?: string;
+      basePoints?: number;
+      suggestedSeconds?: number;
     }>;
   }) => Promise<any>;
+  onQuestionCompleted?: (questionId: number) => void;
   onExit: () => void;
   onAutoGenerateMissingQuestions?: () => Promise<void>;
 }
@@ -88,16 +96,25 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
   questions: rawQuestions,
   gradeLevel,
   topicCode,
+  selectedDifficulty = 'easy',
   gameMode,
   onSubmitSession,
+  onQuestionCompleted,
   onExit,
   onAutoGenerateMissingQuestions,
 }) => {
-  // Guarantee zero duplicate questions within any quiz session
-  const questions = React.useMemo(() => {
+  // Strictly filter by selectedDifficulty and guarantee zero duplicate questions
+  const filteredIncomingQuestions = React.useMemo(() => {
     const seenPrompts = new Set<string>();
     const seenIds = new Set<number>();
     return (rawQuestions || []).filter((q) => {
+      if (
+        selectedDifficulty &&
+        selectedDifficulty !== 'ALL' &&
+        q.difficulty !== selectedDifficulty
+      ) {
+        return false;
+      }
       const norm = String(q.prompt || '')
         .trim()
         .replace(/\s+/g, ' ')
@@ -109,7 +126,21 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
       seenIds.add(q.id);
       return true;
     });
-  }, [rawQuestions]);
+  }, [rawQuestions, selectedDifficulty]);
+
+  // Latch active session questions so removing a completed question from the parent's unanswered pool
+  // immediately upon answering does not unmount the current explanation or final summary screen
+  const [sessionQuestions, setSessionQuestions] = useState<QuestionItem[]>(
+    () => filteredIncomingQuestions
+  );
+
+  useEffect(() => {
+    if (sessionQuestions.length === 0 && filteredIncomingQuestions.length > 0) {
+      setSessionQuestions(filteredIncomingQuestions);
+    }
+  }, [filteredIncomingQuestions, sessionQuestions.length]);
+
+  const questions = sessionQuestions;
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [untimedMode, setUntimedMode] = useState(false);
@@ -131,6 +162,12 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
       questionId: number;
       userAnswer: string;
       timeSpentSeconds: number;
+      prompt?: string;
+      correctAnswer?: string;
+      explanation?: string;
+      difficulty?: string;
+      basePoints?: number;
+      suggestedSeconds?: number;
     }>
   >([]);
 
@@ -187,13 +224,19 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
   }, [questions, onAutoGenerateMissingQuestions]);
 
   if (!questions || questions.length === 0) {
+    const diffLabel =
+      selectedDifficulty === 'hard'
+        ? 'Nâng cao'
+        : selectedDifficulty === 'medium'
+        ? 'Trung bình'
+        : 'Cơ bản';
     return (
       <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center max-w-2xl mx-auto space-y-4">
         <p className="text-base font-bold text-[#3975DC]">
-          Đang tự động khởi tạo bộ câu hỏi mới cho Lớp {gradeLevel}...
+          Đang tự động khởi tạo bộ câu hỏi mới (Mức độ: {diffLabel}) cho Lớp {gradeLevel}...
         </p>
         <p className="text-xs text-slate-600">
-          Hệ thống phát hiện chưa có câu hỏi cho mục đang chọn và đang tự động sinh câu hỏi chuẩn xác không trùng lặp.
+          Các câu hỏi trước đó đã được hoàn thành và xóa khỏi danh sách câu chưa làm. Hệ thống đang tự động sinh câu hỏi mới không trùng lặp đúng mức độ khó bạn chọn.
         </p>
         <div className="flex items-center justify-center gap-3 pt-2">
           {onAutoGenerateMissingQuestions && (
@@ -202,7 +245,7 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
               onClick={() => onAutoGenerateMissingQuestions()}
               className="px-5 py-2.5 bg-[#8861D9] text-white text-xs font-bold rounded-xl hover:bg-[#734bc4] transition-colors whitespace-nowrap shrink-0"
             >
-              Tạo câu hỏi ngay
+              Tạo câu hỏi mới ngay
             </button>
           )}
           <button
@@ -272,8 +315,19 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
         questionId: currentQuestion.id,
         userAnswer: answerStr,
         timeSpentSeconds: questionTimer,
+        prompt: currentQuestion.prompt,
+        correctAnswer: currentQuestion.correctAnswer,
+        explanation: currentQuestion.explanation,
+        difficulty: currentQuestion.difficulty,
+        basePoints: currentQuestion.basePoints,
+        suggestedSeconds: currentQuestion.suggestedSeconds,
       },
     ]);
+
+    // Immediately remove this completed question from the unanswered questions pool
+    if (onQuestionCompleted) {
+      onQuestionCompleted(currentQuestion.id);
+    }
   };
 
   const handleNextOrFinish = async () => {
@@ -455,13 +509,13 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
       {/* Top Quiz HUD Header */}
       <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 text-xs text-slate-500">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
             <span>Lớp {currentQuestion.gradeLevel}</span>
             <span aria-hidden="true">·</span>
             <span>{currentQuestion.lessonTitle}</span>
             <span aria-hidden="true">·</span>
-            <span>
-              Độ khó:{' '}
+            <span className="font-bold text-[#8861D9]">
+              Độ khó đang chọn:{' '}
               {currentQuestion.difficulty === 'hard'
                 ? 'Nâng cao'
                 : currentQuestion.difficulty === 'medium'
@@ -469,7 +523,14 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
                 : 'Cơ bản'}
             </span>
             <span aria-hidden="true">·</span>
-            <span>{currentQuestion.sourceNote}</span>
+            <span className="font-semibold text-emerald-700">
+              Còn lại{' '}
+              {Math.max(
+                0,
+                questions.length - currentIndex - (isCurrentChecked ? 1 : 0)
+              )}{' '}
+              câu chưa làm trong lượt này
+            </span>
           </div>
           <h2 className="text-lg font-bold text-slate-900 mt-1">
             {GAME_MODE_TITLES[gameMode]?.title}
@@ -715,26 +776,31 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
         {/* Step-by-step Solution Feedback after Check */}
         {isCurrentChecked && (
           <div
-            className={`p-5 rounded-xl border ${
+            className={`p-5 rounded-xl border space-y-2 ${
               isCurrentCorrect
                 ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
                 : 'bg-rose-50/70 border-rose-200 text-rose-950'
             }`}
           >
-            <div className="flex items-center gap-2 font-bold text-base mb-1.5">
-              {isCurrentCorrect ? (
-                <>
-                  <CheckCircle2 className="w-5 h-5 text-emerald-600" />
-                  <span>Chính xác! Bạn nhận được điểm thưởng!</span>
-                </>
-              ) : (
-                <>
-                  <XCircle className="w-5 h-5 text-rose-600" />
-                  <span>
-                    Chưa chính xác. Đáp án đúng là: {currentQuestion.correctAnswer}
-                  </span>
-                </>
-              )}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-base">
+                {isCurrentCorrect ? (
+                  <>
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                    <span>Chính xác! Bạn nhận được điểm thưởng!</span>
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="w-5 h-5 text-rose-600" />
+                    <span>
+                      Chưa chính xác. Đáp án đúng là: {currentQuestion.correctAnswer}
+                    </span>
+                  </>
+                )}
+              </div>
+              <span className="text-xs font-semibold text-emerald-800 bg-emerald-100/80 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                Đã làm xong · Đã tự động xóa khỏi danh sách câu hỏi chưa làm
+              </span>
             </div>
             <p className="text-sm leading-relaxed">
               <strong>Lời giải từng bước:</strong> {currentQuestion.explanation}

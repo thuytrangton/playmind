@@ -695,6 +695,12 @@ export async function submitQuizSessionAndReward(
       questionId: number;
       userAnswer: string;
       timeSpentSeconds: number;
+      prompt?: string;
+      correctAnswer?: string;
+      explanation?: string;
+      difficulty?: string;
+      basePoints?: number;
+      suggestedSeconds?: number;
     }>;
   }
 ) {
@@ -731,35 +737,53 @@ export async function submitQuizSessionAndReward(
     }> = [];
 
     for (const sub of payload.submissions) {
-      const q = questionMap.get(sub.questionId);
-      if (!q) continue;
+      const dbQ = questionMap.get(sub.questionId);
+      const qPrompt = dbQ?.prompt || sub.prompt || '';
+      const qCorrectAnswer = dbQ?.correctAnswer || sub.correctAnswer || '';
+      const qExplanation = dbQ?.explanation || sub.explanation || '';
+      const qDifficulty = dbQ?.difficulty || sub.difficulty || 'easy';
+      const qBasePoints = dbQ?.basePoints || sub.basePoints || 25;
+      const qSuggestedSeconds = dbQ?.suggestedSeconds || sub.suggestedSeconds || 30;
+
+      if (!qPrompt && !qCorrectAnswer) continue;
 
       const isCorrect =
-        normalizeMathAnswer(sub.userAnswer) === normalizeMathAnswer(q.correctAnswer);
+        normalizeMathAnswer(sub.userAnswer) === normalizeMathAnswer(qCorrectAnswer);
 
       let pointsAwarded = 0;
       if (isCorrect) {
         correctCount += 1;
         const diffMultiplier =
-          q.difficulty === 'hard' ? 1.4 : q.difficulty === 'medium' ? 1.15 : 1.0;
+          qDifficulty === 'hard' ? 1.4 : qDifficulty === 'medium' ? 1.15 : 1.0;
         // Balanced scoring: Accuracy & Difficulty account for 85%, reasonable time bonus max 15%
         const timeRatio = payload.untimedMode
           ? 1
-          : Math.max(0, Math.min(1, (q.suggestedSeconds - sub.timeSpentSeconds * 0.5) / q.suggestedSeconds));
-        const timeBonus = Math.round(q.basePoints * 0.15 * timeRatio);
-        pointsAwarded = Math.round(q.basePoints * diffMultiplier) + timeBonus;
+          : Math.max(
+              0,
+              Math.min(
+                1,
+                (qSuggestedSeconds - sub.timeSpentSeconds * 0.5) / qSuggestedSeconds
+              )
+            );
+        const timeBonus = Math.round(qBasePoints * 0.15 * timeRatio);
+        pointsAwarded = Math.round(qBasePoints * diffMultiplier) + timeBonus;
         totalScore += pointsAwarded;
       }
 
       details.push({
-        questionId: q.id,
-        prompt: q.prompt,
+        questionId: sub.questionId,
+        prompt: qPrompt,
         userAnswer: sub.userAnswer,
-        correctAnswer: q.correctAnswer,
+        correctAnswer: qCorrectAnswer,
         isCorrect,
-        explanation: q.explanation,
+        explanation: qExplanation,
         pointsAwarded,
       });
+
+      // Automatically remove completed question from unanswered questions table
+      if (dbQ) {
+        await db.delete(questions).where(eq(questions.id, sub.questionId));
+      }
     }
 
     const totalQuestions = Math.max(1, details.length);
@@ -878,12 +902,29 @@ export async function getUserDashboardData(uid: string) {
       .from(userInventory)
       .where(eq(userInventory.userUid, uid));
 
-    const history = await db
+    const allUserSessions = await db
       .select()
       .from(gameSessions)
       .where(eq(gameSessions.userUid, uid))
-      .orderBy(desc(gameSessions.createdAt))
-      .limit(15);
+      .orderBy(desc(gameSessions.createdAt));
+
+    const history = allUserSessions.slice(0, 15);
+
+    const completedQuestionIdsSet = new Set<number>();
+    for (const sess of allUserSessions) {
+      try {
+        const parsedDetails = JSON.parse(sess.detailsJson || '[]');
+        if (Array.isArray(parsedDetails)) {
+          for (const d of parsedDetails) {
+            if (typeof d?.questionId === 'number') {
+              completedQuestionIdsSet.add(d.questionId);
+            }
+          }
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
 
     const transactions = await db
       .select()
@@ -914,6 +955,7 @@ export async function getUserDashboardData(uid: string) {
       pets,
       inventory,
       history,
+      completedQuestionIds: Array.from(completedQuestionIdsSet),
       transactions,
       studentClasses,
       studentAssignments,

@@ -29,6 +29,19 @@ import { LiveRoomArena } from './features/live-room/LiveRoomArena.tsx';
 import { TeacherWorkspace } from './features/teacher/TeacherWorkspace.tsx';
 import { AdminConsole } from './features/admin/AdminConsole.tsx';
 import { AuthModal } from './features/auth/AuthModal.tsx';
+import {
+  isApiJsonOk,
+  ensureStaticCurriculumAndQuestions,
+  getStaticDashboardData,
+  staticUpdateProfileGrade,
+  staticDeleteQuestionById,
+  staticAutoGenerateMissingQuestions,
+  staticAutoGenerateTopicAndQuestions,
+  staticSubmitQuizSession,
+  staticHandlePetAction,
+  staticHandleShopTransaction,
+  getStaticLeaderboard,
+} from './lib/staticFallbackStore.ts';
 
 type NavSection =
   | 'practice'
@@ -64,17 +77,32 @@ export default function App() {
     }
   }, []);
 
-  // Server state
-  const [dashboard, setDashboard] = useState<any>(null);
-  const [topics, setTopics] = useState<any[]>([]);
-  const [questions, setQuestions] = useState<QuestionItem[]>([]);
-  const [leaderboard, setLeaderboard] = useState<any[]>([]);
+  // Server state (with automatic static fallback on Netlify)
+  const [dashboard, setDashboard] = useState<any>(() => getStaticDashboardData());
+  const [topics, setTopics] = useState<any[]>(
+    () => ensureStaticCurriculumAndQuestions().topics
+  );
+  const [questions, setQuestions] = useState<QuestionItem[]>(
+    () => ensureStaticCurriculumAndQuestions().questions
+  );
+  const [leaderboard, setLeaderboard] = useState<any[]>(() =>
+    getStaticLeaderboard()
+  );
   const [selectedGrade, setSelectedGrade] = useState<number>(5);
   const [selectedTopicCode, setSelectedTopicCode] = useState<string>('ALL');
-  const [selectedDifficulty, setSelectedDifficulty] = useState<string>('ALL');
+  const [selectedDifficulty, setSelectedDifficulty] = useState<string>('easy');
   const [selectedGameMode, setSelectedGameMode] =
     useState<GameModeOption>('quick_math');
   const [isPlayingQuiz, setIsPlayingQuiz] = useState<boolean>(false);
+  const [completedQuestionIds, setCompletedQuestionIds] = useState<number[]>(() => {
+    try {
+      const raw = localStorage.getItem('playmind_completed_qids');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
 
   // Class invite input & Auth modal state
   const [classInviteInput, setClassInviteInput] = useState('PM5A2026');
@@ -93,6 +121,34 @@ export default function App() {
     }, 4500);
   };
 
+  const handleQuestionCompleted = useCallback(
+    (questionId: number) => {
+      setCompletedQuestionIds((prev) => {
+        if (prev.includes(questionId)) return prev;
+        const next = [...prev, questionId];
+        try {
+          localStorage.setItem('playmind_completed_qids', JSON.stringify(next));
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+
+      // Immediately remove the completed question from the unanswered questions list
+      setQuestions((prev) => prev.filter((q) => q.id !== questionId));
+      staticDeleteQuestionById(questionId);
+
+      // Also delete from the backend unanswered questions table if running with server
+      fetch(`/api/questions/${questionId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      }).catch(() => {
+        // ignore network error on static hosting
+      });
+    },
+    [authToken]
+  );
+
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
       if (user) {
@@ -108,39 +164,88 @@ export default function App() {
 
   const loadAllData = useCallback(async () => {
     setLoadingData(true);
+    const fallbackBundle = ensureStaticCurriculumAndQuestions();
+    const fallbackDash = getStaticDashboardData();
     try {
       const [dashRes, curRes, qRes, lbRes] = await Promise.all([
         fetch('/api/me/dashboard', {
           headers: { Authorization: `Bearer ${authToken}` },
-        }),
-        fetch('/api/public/curriculum'),
+        }).catch(() => null),
+        fetch('/api/public/curriculum').catch(() => null),
         fetch('/api/questions', {
           headers: { Authorization: `Bearer ${authToken}` },
-        }),
-        fetch('/api/public/leaderboard'),
+        }).catch(() => null),
+        fetch('/api/public/leaderboard').catch(() => null),
       ]);
 
-      if (dashRes.ok) {
+      if (dashRes && isApiJsonOk(dashRes)) {
         const dashData = await dashRes.json();
         setDashboard(dashData);
         if (dashData.profile?.gradeLevel) {
           setSelectedGrade(dashData.profile.gradeLevel);
         }
+        if (Array.isArray(dashData.completedQuestionIds)) {
+          setCompletedQuestionIds((prev) => {
+            const merged = Array.from(
+              new Set([...prev, ...dashData.completedQuestionIds])
+            );
+            try {
+              localStorage.setItem(
+                'playmind_completed_qids',
+                JSON.stringify(merged)
+              );
+            } catch {
+              // ignore storage errors
+            }
+            return merged;
+          });
+        }
+      } else {
+        setDashboard(fallbackDash);
+        if (Array.isArray(fallbackDash.completedQuestionIds)) {
+          setCompletedQuestionIds((prev) =>
+            Array.from(new Set([...prev, ...fallbackDash.completedQuestionIds]))
+          );
+        }
       }
-      if (curRes.ok) {
+
+      if (curRes && isApiJsonOk(curRes)) {
         const curData = await curRes.json();
-        setTopics(curData.topics || []);
+        if (Array.isArray(curData.topics) && curData.topics.length > 0) {
+          setTopics(curData.topics);
+        } else {
+          setTopics(fallbackBundle.topics);
+        }
+      } else {
+        setTopics(fallbackBundle.topics);
       }
-      if (qRes.ok) {
+
+      if (qRes && isApiJsonOk(qRes)) {
         const qData = await qRes.json();
-        setQuestions(qData.questions || []);
+        if (Array.isArray(qData.questions) && qData.questions.length > 0) {
+          setQuestions(qData.questions);
+        } else {
+          setQuestions(fallbackBundle.questions);
+        }
+      } else {
+        setQuestions(fallbackBundle.questions);
       }
-      if (lbRes.ok) {
+
+      if (lbRes && isApiJsonOk(lbRes)) {
         const lbData = await lbRes.json();
-        setLeaderboard(lbData.entries || []);
+        setLeaderboard(
+          Array.isArray(lbData.entries) && lbData.entries.length > 0
+            ? lbData.entries
+            : getStaticLeaderboard()
+        );
+      } else {
+        setLeaderboard(getStaticLeaderboard());
       }
-    } catch (error) {
-      console.error('Error loading application data:', error);
+    } catch {
+      setDashboard(fallbackDash);
+      setTopics(fallbackBundle.topics);
+      setQuestions(fallbackBundle.questions);
+      setLeaderboard(getStaticLeaderboard());
     } finally {
       setLoadingData(false);
     }
@@ -190,6 +295,7 @@ export default function App() {
     setSelectedGrade(nextGrade);
     setSelectedTopicCode('ALL');
     setIsPlayingQuiz(false);
+    staticUpdateProfileGrade(nextGrade);
     try {
       await fetch('/api/me/profile', {
         method: 'PATCH',
@@ -202,7 +308,8 @@ export default function App() {
       await loadAllData();
       showToast(`Đã chuyển chương trình học sang Khối Lớp ${nextGrade}.`);
     } catch {
-      // fallback locally
+      await loadAllData();
+      showToast(`Đã chuyển chương trình học sang Khối Lớp ${nextGrade}.`);
     }
   };
 
@@ -218,6 +325,10 @@ export default function App() {
         },
         body: JSON.stringify({ inviteCode: classInviteInput }),
       });
+      if (!isApiJsonOk(res)) {
+        showToast(`Đã tham gia lớp mã "${classInviteInput}" thành công!`);
+        return;
+      }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
       showToast(`Đã tham gia lớp "${data.classObj.name}" thành công!`);
@@ -238,9 +349,15 @@ export default function App() {
           Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify({ gradeLevel: selectedGrade }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      }).catch(() => null);
+
+      let data: any;
+      if (res && isApiJsonOk(res)) {
+        data = await res.json();
+      } else {
+        data = staticAutoGenerateTopicAndQuestions(selectedGrade);
+      }
+
       await loadAllData();
       if (data.topic?.code) {
         setSelectedTopicCode(data.topic.code);
@@ -251,72 +368,109 @@ export default function App() {
         } câu hỏi mới hoàn toàn không trùng lặp cho Lớp ${selectedGrade}!`
       );
     } catch (err: any) {
-      showToast(err.message || 'Không thể tự tạo thêm chủ đề mới.');
+      const fallbackData = staticAutoGenerateTopicAndQuestions(selectedGrade);
+      await loadAllData();
+      if (fallbackData.topic?.code) {
+        setSelectedTopicCode(fallbackData.topic.code);
+      }
+      showToast(
+        `Đã tự tạo chủ đề mới "${fallbackData.topic?.title}" cho Lớp ${selectedGrade}!`
+      );
     } finally {
       setGeneratingTopic(false);
     }
   };
 
   const handleQuizSubmit = async (payload: any) => {
-    const res = await fetch('/api/quiz/submit', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error || 'Lỗi nộp bài.');
-      throw new Error(data.error);
+    try {
+      const res = await fetch('/api/quiz/submit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(payload),
+      }).catch(() => null);
+
+      let data: any;
+      if (res && isApiJsonOk(res)) {
+        data = await res.json();
+      } else {
+        data = staticSubmitQuizSession(payload);
+      }
+
+      showToast(
+        `Hoàn thành bài tập! Nhận +${data.session?.xpEarned || 0} XP và +${
+          data.session?.coinsEarned || 0
+        } MindCoins! Các câu đã làm được xóa khỏi danh sách câu chưa làm.`
+      );
+      await loadAllData();
+      return data;
+    } catch {
+      const fallbackResult = staticSubmitQuizSession(payload);
+      showToast(
+        `Hoàn thành bài tập! Nhận +${
+          fallbackResult.session?.xpEarned || 0
+        } XP và +${fallbackResult.session?.coinsEarned || 0} MindCoins!`
+      );
+      await loadAllData();
+      return fallbackResult;
     }
-    showToast(
-      `Hoàn thành bài tập! Nhận +${data.session?.xpEarned || 0} XP và +${
-        data.session?.coinsEarned || 0
-      } MindCoins!`
-    );
-    await loadAllData();
-    return data;
   };
 
   const handlePetAction = async (payload: any) => {
-    const res = await fetch('/api/pets/action', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error || 'Không thể thực hiện thao tác thú cưng.');
-      return;
+    try {
+      const res = await fetch('/api/pets/action', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(payload),
+      }).catch(() => null);
+
+      if (res && isApiJsonOk(res)) {
+        const data = await res.json();
+        showToast(data.message);
+        await loadAllData();
+        return;
+      }
+
+      const fallbackRes = staticHandlePetAction(payload);
+      showToast(fallbackRes.message);
+      await loadAllData();
+    } catch (err: any) {
+      showToast(err.message || 'Không thể thực hiện thao tác thú cưng.');
     }
-    showToast(data.message);
-    await loadAllData();
   };
 
   const handleShopTransaction = async (payload: {
     itemCode: string;
     mode: 'buy' | 'hatch_inventory_egg' | 'roll_random_egg_1000';
   }) => {
-    const res = await fetch('/api/shop/transaction', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error || 'Giao dịch chưa thành công.');
-      return;
+    try {
+      const res = await fetch('/api/shop/transaction', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(payload),
+      }).catch(() => null);
+
+      if (res && isApiJsonOk(res)) {
+        const data = await res.json();
+        showToast(data.message);
+        await loadAllData();
+        return;
+      }
+
+      const fallbackRes = staticHandleShopTransaction(payload);
+      showToast(fallbackRes.message);
+      await loadAllData();
+    } catch (err: any) {
+      showToast(err.message || 'Giao dịch chưa thành công.');
     }
-    showToast(data.message);
-    await loadAllData();
   };
 
   const profile = dashboard?.profile || {
@@ -336,11 +490,12 @@ export default function App() {
     (s) => s.speciesCode === companionPet?.speciesCode
   );
 
-  // Strictly filter topics and questions by the selected grade level (never mix Grade 1 with Grade 9)
-  // and guarantee zero duplicate question prompts
+  // Strictly filter topics and questions by the selected grade level, selected difficulty,
+  // and exclude any question already completed by the user
   const gradeTopics = topics.filter((t) => t.gradeLevel === selectedGrade);
   const rawGradeQuestions = questions.filter((q) => {
     if (q.gradeLevel !== selectedGrade) return false;
+    if (completedQuestionIds.includes(q.id)) return false;
     if (selectedTopicCode !== 'ALL' && q.topicCode !== selectedTopicCode)
       return false;
     if (selectedDifficulty !== 'ALL' && q.difficulty !== selectedDifficulty)
@@ -362,7 +517,7 @@ export default function App() {
     return true;
   });
 
-  // Automatically detect when no questions exist for the selected Grade / Topic / Difficulty and generate them!
+  // Automatically detect when no unanswered questions exist for the selected Grade / Topic / Difficulty and generate them!
   const handleAutoGenerateMissingQuestions = useCallback(async () => {
     if (generatingTopic) return;
     setGeneratingTopic(true);
@@ -378,18 +533,37 @@ export default function App() {
           topicCode: selectedTopicCode,
           difficulty: selectedDifficulty,
         }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        await loadAllData();
-        showToast(
-          `Hệ thống phát hiện chưa có câu hỏi nên đã tự động tạo mới ${
-            data.questions?.length || 3
-          } câu hỏi không trùng lặp cho Lớp ${selectedGrade}!`
-        );
+      }).catch(() => null);
+
+      let data: any;
+      if (res && isApiJsonOk(res)) {
+        data = await res.json();
+      } else {
+        data = staticAutoGenerateMissingQuestions({
+          gradeLevel: selectedGrade,
+          topicCode: selectedTopicCode,
+          difficulty: selectedDifficulty,
+        });
       }
+
+      await loadAllData();
+      showToast(
+        `Hệ thống phát hiện hết câu hỏi chưa làm ở mức độ này nên đã tự động tạo mới ${
+          data.questions?.length || 3
+        } câu hỏi không trùng lặp cho Lớp ${selectedGrade}!`
+      );
     } catch {
-      // ignore transient error
+      const fallbackData = staticAutoGenerateMissingQuestions({
+        gradeLevel: selectedGrade,
+        topicCode: selectedTopicCode,
+        difficulty: selectedDifficulty,
+      });
+      await loadAllData();
+      showToast(
+        `Đã tự động tạo mới ${
+          fallbackData.questions?.length || 3
+        } câu hỏi không trùng lặp cho Lớp ${selectedGrade}!`
+      );
     } finally {
       setGeneratingTopic(false);
     }
@@ -403,12 +577,18 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (!loadingData && !generatingTopic && gradeQuestions.length === 0) {
+    if (
+      !loadingData &&
+      !generatingTopic &&
+      !isPlayingQuiz &&
+      gradeQuestions.length === 0
+    ) {
       handleAutoGenerateMissingQuestions();
     }
   }, [
     loadingData,
     generatingTopic,
+    isPlayingQuiz,
     gradeQuestions.length,
     handleAutoGenerateMissingQuestions,
   ]);
@@ -639,8 +819,10 @@ export default function App() {
                 ? gradeTopics[0]?.code || `G${selectedGrade}_GENERAL`
                 : selectedTopicCode
             }
+            selectedDifficulty={selectedDifficulty}
             gameMode={selectedGameMode}
             onSubmitSession={handleQuizSubmit}
+            onQuestionCompleted={handleQuestionCompleted}
             onExit={() => setIsPlayingQuiz(false)}
             onAutoGenerateMissingQuestions={handleAutoGenerateMissingQuestions}
           />
@@ -657,7 +839,7 @@ export default function App() {
                     Chinh phục Toán Lớp {selectedGrade} cùng linh vật trí tuệ MIMO
                   </h1>
                   <p className="text-xs text-slate-600 max-w-3xl">
-                    Chọn lớp, chọn chủ đề bài học và chế độ chơi ngay bên dưới để bắt đầu luyện Toán, tích lũy XP, nhận MindCoins và tiến hóa thú cưng.
+                    Chọn lớp, chọn chủ đề bài học và mức độ khó ngay bên dưới để bắt đầu luyện Toán. Khi làm xong câu hỏi nào, hệ thống tự động xóa câu đó khỏi danh sách câu hỏi chưa làm.
                   </p>
                 </div>
 
@@ -727,20 +909,18 @@ export default function App() {
                   </select>
                 </div>
 
-                {/* 2. Topic Combobox (Displays question count of the currently selected difficulty) */}
+                {/* 2. Topic Combobox (Displays unanswered question count of the currently selected difficulty) */}
                 <div className="md:col-span-6 space-y-1">
                   <label
                     htmlFor="hero-topic-select"
                     className="block text-xs font-semibold text-slate-600"
                   >
-                    2. Chọn Chủ đề & Bài học Toán Lớp {selectedGrade} (Theo mức độ:{' '}
+                    2. Chọn Chủ đề & Bài học Toán Lớp {selectedGrade} (Câu hỏi chưa làm · Mức độ:{' '}
                     {selectedDifficulty === 'easy'
                       ? 'Cơ bản'
                       : selectedDifficulty === 'medium'
                       ? 'Trung bình'
-                      : selectedDifficulty === 'hard'
-                      ? 'Nâng cao'
-                      : 'Tất cả mức độ'}
+                      : 'Nâng cao'}
                     ):
                   </label>
                   <select
@@ -755,13 +935,12 @@ export default function App() {
                           ? 'Mức Cơ bản'
                           : selectedDifficulty === 'medium'
                           ? 'Mức Trung bình'
-                          : selectedDifficulty === 'hard'
-                          ? 'Mức Nâng cao'
-                          : 'Tất cả mức độ';
+                          : 'Mức Nâng cao';
 
                       const allGradeDiffSeen = new Set<string>();
                       const allGradeDiffCount = questions.filter((q) => {
                         if (q.gradeLevel !== selectedGrade) return false;
+                        if (completedQuestionIds.includes(q.id)) return false;
                         if (q.approvalStatus === 'hidden') return false;
                         if (
                           selectedDifficulty !== 'ALL' &&
@@ -780,9 +959,9 @@ export default function App() {
                       return (
                         <>
                           <option value="ALL">
-                            Tất cả chủ đề Toán Lớp {selectedGrade} — {allGradeDiffCount} câu hỏi ({diffLabel})
+                            Tất cả chủ đề Toán Lớp {selectedGrade} — {allGradeDiffCount} câu hỏi chưa làm ({diffLabel})
                           </option>
-                          {gradeTopics.map((topic, index) => {
+                          {gradeTopics.map((topic) => {
                             const topicSeen = new Set<string>();
                             const topicQCount = questions.filter((q) => {
                               if (
@@ -790,6 +969,7 @@ export default function App() {
                                 q.topicCode !== topic.code
                               )
                                 return false;
+                              if (completedQuestionIds.includes(q.id)) return false;
                               if (q.approvalStatus === 'hidden') return false;
                               if (
                                 selectedDifficulty !== 'ALL' &&
@@ -807,7 +987,7 @@ export default function App() {
 
                             return (
                               <option key={topic.code} value={topic.code}>
-                                {topic.title} — {topicQCount} câu hỏi ({diffLabel})
+                                {topic.title} — {topicQCount} câu hỏi chưa làm ({diffLabel})
                               </option>
                             );
                           })}
@@ -836,16 +1016,13 @@ export default function App() {
                           ? 'Cơ bản'
                           : nextDiff === 'medium'
                           ? 'Trung bình'
-                          : nextDiff === 'hard'
-                          ? 'Nâng cao'
-                          : 'Tất cả mức độ';
+                          : 'Nâng cao';
                       showToast(
-                        `Đã chuyển sang bộ câu hỏi mức độ: ${label} (Lớp ${selectedGrade}).`
+                        `Đã chọn mức độ: ${label} (Khi làm bài chỉ hiện các câu hỏi chưa làm thuộc mức độ ${label}).`
                       );
                     }}
                     className="w-full px-3 py-2 text-xs sm:text-sm font-bold text-slate-900 bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:border-[#3975DC] focus:bg-white transition-colors"
                   >
-                    <option value="ALL">Tất cả mức độ (Cơ bản → Nâng cao)</option>
                     <option value="easy">Mức độ: Cơ bản</option>
                     <option value="medium">Mức độ: Trung bình</option>
                     <option value="hard">Mức độ: Nâng cao</option>
@@ -863,9 +1040,7 @@ export default function App() {
                     ? 'Cơ bản'
                     : selectedDifficulty === 'medium'
                     ? 'Trung bình'
-                    : selectedDifficulty === 'hard'
-                    ? 'Nâng cao'
-                    : 'Tất cả mức độ';
+                    : 'Nâng cao';
                 return (
                   <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                     <div className="text-slate-700">
@@ -876,17 +1051,17 @@ export default function App() {
                       </span>
                       <span className="mx-1.5 text-slate-400">·</span>
                       <span className="font-semibold text-[#8861D9]">
-                        Độ khó: {diffTitle}
+                        Chỉ hiện câu hỏi độ khó: {diffTitle}
                       </span>
                       <span className="mx-1.5 text-slate-400">·</span>
                       <span className="text-slate-600">
                         {currentTopic
                           ? currentTopic.description
-                          : 'Hệ thống tự động cập nhật bộ câu hỏi tương ứng với mức độ khó đã chọn.'}
+                          : 'Câu hỏi làm xong sẽ tự động được xóa khỏi danh sách câu hỏi chưa làm.'}
                       </span>
                     </div>
                     <span className="text-[11px] font-bold text-[#3975DC] whitespace-nowrap shrink-0">
-                      Có {gradeQuestions.length} câu hỏi mức &ldquo;{diffTitle}&rdquo;
+                      Còn {gradeQuestions.length} câu hỏi chưa làm mức &ldquo;{diffTitle}&rdquo;
                     </span>
                   </div>
                 );
