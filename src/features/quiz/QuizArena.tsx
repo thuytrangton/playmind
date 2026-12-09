@@ -58,6 +58,7 @@ interface QuizArenaProps {
     }>;
   }) => Promise<any>;
   onExit: () => void;
+  onAutoGenerateMissingQuestions?: () => Promise<void>;
 }
 
 const GAME_MODE_TITLES: Record<string, { title: string; subtitle: string }> = {
@@ -90,6 +91,7 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
   gameMode,
   onSubmitSession,
   onExit,
+  onAutoGenerateMissingQuestions,
 }) => {
   // Guarantee zero duplicate questions within any quiz session
   const questions = React.useMemo(() => {
@@ -178,21 +180,39 @@ export const QuizArena: React.FC<QuizArenaProps> = ({
     return () => clearInterval(interval);
   }, [finalResult, untimedMode, isCurrentChecked]);
 
+  useEffect(() => {
+    if ((!questions || questions.length === 0) && onAutoGenerateMissingQuestions) {
+      onAutoGenerateMissingQuestions();
+    }
+  }, [questions, onAutoGenerateMissingQuestions]);
+
   if (!questions || questions.length === 0) {
     return (
-      <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center max-w-2xl mx-auto">
-        <p className="text-base font-semibold text-slate-900 mb-2">
-          Chưa có câu hỏi cho bộ lọc lớp và chủ đề này
+      <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center max-w-2xl mx-auto space-y-4">
+        <p className="text-base font-bold text-[#3975DC]">
+          Đang tự động khởi tạo bộ câu hỏi mới cho Lớp {gradeLevel}...
         </p>
-        <p className="text-sm text-slate-600 mb-6">
-          Bạn có thể chọn chủ đề khác của Lớp {gradeLevel} hoặc nhờ Giáo viên bổ sung câu hỏi vào ngân hàng.
+        <p className="text-xs text-slate-600">
+          Hệ thống phát hiện chưa có câu hỏi cho mục đang chọn và đang tự động sinh câu hỏi chuẩn xác không trùng lặp.
         </p>
-        <button
-          onClick={onExit}
-          className="px-5 py-2.5 bg-[#3975DC] text-white text-sm font-semibold rounded-xl hover:bg-[#2f63be] transition-colors whitespace-nowrap shrink-0"
-        >
-          Quay lại chọn chủ đề
-        </button>
+        <div className="flex items-center justify-center gap-3 pt-2">
+          {onAutoGenerateMissingQuestions && (
+            <button
+              type="button"
+              onClick={() => onAutoGenerateMissingQuestions()}
+              className="px-5 py-2.5 bg-[#8861D9] text-white text-xs font-bold rounded-xl hover:bg-[#734bc4] transition-colors whitespace-nowrap shrink-0"
+            >
+              Tạo câu hỏi ngay
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onExit}
+            className="px-5 py-2.5 bg-slate-100 text-slate-700 text-xs font-semibold rounded-xl hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0"
+          >
+            Quay lại
+          </button>
+        </div>
       </div>
     );
   }

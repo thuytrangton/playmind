@@ -362,6 +362,57 @@ export default function App() {
     return true;
   });
 
+  // Automatically detect when no questions exist for the selected Grade / Topic / Difficulty and generate them!
+  const handleAutoGenerateMissingQuestions = useCallback(async () => {
+    if (generatingTopic) return;
+    setGeneratingTopic(true);
+    try {
+      const res = await fetch('/api/questions/auto-generate-missing', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          gradeLevel: selectedGrade,
+          topicCode: selectedTopicCode,
+          difficulty: selectedDifficulty,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        await loadAllData();
+        showToast(
+          `Hệ thống phát hiện chưa có câu hỏi nên đã tự động tạo mới ${
+            data.questions?.length || 3
+          } câu hỏi không trùng lặp cho Lớp ${selectedGrade}!`
+        );
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setGeneratingTopic(false);
+    }
+  }, [
+    authToken,
+    generatingTopic,
+    loadAllData,
+    selectedDifficulty,
+    selectedGrade,
+    selectedTopicCode,
+  ]);
+
+  useEffect(() => {
+    if (!loadingData && !generatingTopic && gradeQuestions.length === 0) {
+      handleAutoGenerateMissingQuestions();
+    }
+  }, [
+    loadingData,
+    generatingTopic,
+    gradeQuestions.length,
+    handleAutoGenerateMissingQuestions,
+  ]);
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-slate-900">
       {/* STRICT 3-ZONE TOP BAR CONTRACT */}
@@ -591,6 +642,7 @@ export default function App() {
             gameMode={selectedGameMode}
             onSubmitSession={handleQuizSubmit}
             onExit={() => setIsPlayingQuiz(false)}
+            onAutoGenerateMissingQuestions={handleAutoGenerateMissingQuestions}
           />
         ) : activeNav === 'practice' ? (
           <div className="space-y-4">

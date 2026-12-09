@@ -501,14 +501,18 @@ export async function getQuestionsBank(filters: {
 }) {
   try {
     await ensureSeededDatabase();
-    const all = await db
+    let all = await db
       .select()
       .from(questions)
       .orderBy(asc(questions.gradeLevel), desc(questions.id));
 
-    const filtered = all.filter((q) => {
+    const filterFn = (q: (typeof all)[number]) => {
       if (filters.gradeLevel && q.gradeLevel !== filters.gradeLevel) return false;
-      if (filters.topicCode && filters.topicCode !== 'ALL' && q.topicCode !== filters.topicCode)
+      if (
+        filters.topicCode &&
+        filters.topicCode !== 'ALL' &&
+        q.topicCode !== filters.topicCode
+      )
         return false;
       if (
         filters.difficulty &&
@@ -529,7 +533,23 @@ export async function getQuestionsBank(filters: {
       )
         return false;
       return true;
-    });
+    };
+
+    let filtered = all.filter(filterFn);
+
+    // If no questions are found for the requested grade/topic/difficulty, automatically generate them!
+    if (filtered.length === 0) {
+      await autoGenerateQuestionsForFilter({
+        gradeLevel: filters.gradeLevel || 5,
+        topicCode: filters.topicCode || 'ALL',
+        difficulty: filters.difficulty || 'ALL',
+      });
+      all = await db
+        .select()
+        .from(questions)
+        .orderBy(asc(questions.gradeLevel), desc(questions.id));
+      filtered = all.filter(filterFn);
+    }
 
     // Strict non-duplication filter by normalized prompt
     const uniqueByPrompt: typeof filtered = [];
@@ -1921,5 +1941,112 @@ export async function autoGenerateMoreTopicsAndQuestions(
     );
   }
 }
+
+export async function autoGenerateQuestionsForFilter(payload: {
+  gradeLevel: number;
+  topicCode?: string;
+  difficulty?: string;
+  count?: number;
+  creatorUid?: string;
+}) {
+  try {
+    await ensureSeededDatabase();
+    const cleanGrade =
+      payload.gradeLevel >= 1 && payload.gradeLevel <= 12
+        ? Math.round(payload.gradeLevel)
+        : 5;
+
+    const allTopics = await db.select().from(mathTopics);
+    const gradeTopics = allTopics.filter((t) => t.gradeLevel === cleanGrade);
+
+    let targetTopic = gradeTopics.find((t) => t.code === payload.topicCode);
+    if (!targetTopic) {
+      if (
+        payload.topicCode &&
+        payload.topicCode !== 'ALL' &&
+        !allTopics.some((t) => t.code === payload.topicCode)
+      ) {
+        // Create the requested topic if it does not exist yet
+        const createdTopics = await db
+          .insert(mathTopics)
+          .values({
+            code: payload.topicCode,
+            title: `Chuyên đề Toán Lớp ${cleanGrade} (${payload.topicCode})`,
+            gradeLevel: cleanGrade,
+            levelTier: getLevelTierForGrade(cleanGrade),
+            description: `Chuyên đề bài tập tự động khởi tạo cho học sinh Lớp ${cleanGrade}.`,
+            lessonOrder: gradeTopics.length + 1,
+          })
+          .onConflictDoNothing()
+          .returning();
+        targetTopic = createdTopics[0];
+      }
+      if (!targetTopic) {
+        targetTopic = gradeTopics[0];
+      }
+    }
+
+    // If the grade still has no topics at all, generate a new topic first
+    if (!targetTopic) {
+      const genTopicResult = await autoGenerateMoreTopicsAndQuestions(
+        cleanGrade,
+        payload.creatorUid || 'system'
+      );
+      return {
+        topic: genTopicResult.topic,
+        questions: genTopicResult.questions,
+      };
+    }
+
+    const existingQuestions = await db.select().from(questions);
+    const existingNormalizedPrompts = new Set(
+      existingQuestions.map((q) => normalizePromptForDedup(q.prompt))
+    );
+
+    const requestedDiff = payload.difficulty;
+    const diffsToGenerate: Array<'easy' | 'medium' | 'hard'> =
+      requestedDiff === 'easy' ||
+      requestedDiff === 'medium' ||
+      requestedDiff === 'hard'
+        ? [requestedDiff, requestedDiff, requestedDiff]
+        : ['easy', 'medium', 'hard'];
+
+    const insertedQuestions = [];
+    for (let i = 0; i < diffsToGenerate.length; i++) {
+      const diff = diffsToGenerate[i];
+      const newQ = buildUniqueQuestionForTopicAndDifficulty(
+        targetTopic.code,
+        cleanGrade,
+        targetTopic.title,
+        diff,
+        existingNormalizedPrompts,
+        Date.now() % 10000 + i * 19 + cleanGrade * 7
+      );
+      const saved = await db
+        .insert(questions)
+        .values({
+          ...newQ,
+          sourceNote: 'Tự động tạo khi phát hiện thiếu câu hỏi (Không trùng lặp)',
+          creatorUid: payload.creatorUid || 'system',
+        })
+        .returning();
+      if (saved[0]) {
+        insertedQuestions.push(saved[0]);
+      }
+    }
+
+    return {
+      topic: targetTopic,
+      questions: insertedQuestions,
+    };
+  } catch (error: any) {
+    console.error('Failed to autoGenerateQuestionsForFilter:', error);
+    throw new Error(
+      error.message || 'Không thể tự động tạo bổ sung câu hỏi.',
+      { cause: error }
+    );
+  }
+}
+
 
 

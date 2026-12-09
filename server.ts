@@ -34,6 +34,7 @@ import {
   registerUserAccount,
   findUserByEmailForAuth,
   autoGenerateMoreTopicsAndQuestions,
+  autoGenerateQuestionsForFilter,
 } from './src/db/repository.ts';
 
 async function startServer() {
@@ -184,6 +185,29 @@ async function startServer() {
         res.status(400).json({
           error:
             error.message || 'Không thể tự động tạo thêm chủ đề và câu hỏi.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/questions/auto-generate-missing',
+    requireAuth,
+    async (req: AuthRequest, res) => {
+      try {
+        const gradeLevel = Number(req.body?.gradeLevel) || 5;
+        const topicCode = String(req.body?.topicCode || 'ALL');
+        const difficulty = String(req.body?.difficulty || 'ALL');
+        const result = await autoGenerateQuestionsForFilter({
+          gradeLevel,
+          topicCode,
+          difficulty,
+          creatorUid: req.user!.uid,
+        });
+        res.status(201).json(result);
+      } catch (error: any) {
+        res.status(400).json({
+          error: error.message || 'Không thể tự động tạo câu hỏi mới.',
         });
       }
     }
